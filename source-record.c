@@ -1126,7 +1126,53 @@ static uint32_t get_audio_track_mask(obs_data_t *settings)
 	return mask;
 }
 
-static void update_encoder(struct source_record_filter_context *filter, obs_data_t *settings, bool need_obs_encoder)
+/* True while an output or encoder can still access filter->audio_output. The
+ * custom ffmpeg output uses it without an OBS encoder, so checking only the
+ * encoders is not enough. */
+static bool audio_output_in_use(struct source_record_filter_context *filter)
+{
+	if (filter->starting_file_output || filter->starting_stream_output || filter->starting_replay_output ||
+	    filter->stopping_file_output || filter->stopping_stream_output || filter->stopping_replay_output ||
+	    os_atomic_load_long(&filter->active_stop_threads) > 0)
+		return true;
+	/* a started output that is still connecting is not active yet */
+	if (filter->output_active && (filter->fileOutput || filter->streamOutput || filter->replayOutput))
+		return true;
+	if (obs_output_active(filter->fileOutput) || obs_output_active(filter->streamOutput) ||
+	    obs_output_active(filter->replayOutput))
+		return true;
+	for (int i = 0; i < MAX_AUDIO_MIXES; i++) {
+		if (filter->audioEncoder[i] && obs_encoder_active(filter->audioEncoder[i]))
+			return true;
+	}
+	return false;
+}
+
+/* The audio output can only be replaced after all outputs stopped. Ask the
+ * tick to restart them, unless that would overwrite the current recording
+ * because its file name has no variable part. */
+static void defer_audio_change(struct source_record_filter_context *filter, obs_data_t *settings)
+{
+	if (filter->restart)
+		return;
+	if (filter->fileOutput && !strchr(obs_data_get_string(settings, "filename_formatting"), '%')) {
+		blog(LOG_WARNING,
+		     "Source Record: the audio change of '%s' is applied after the current recording, "
+		     "restarting now would overwrite the file",
+		     obs_source_get_name(filter->source));
+		return;
+	}
+	if (filter->output_active || filter->starting_file_output || filter->starting_stream_output ||
+	    filter->starting_replay_output) {
+		blog(LOG_INFO, "Source Record: restarting the outputs of '%s' to change the audio",
+		     obs_source_get_name(filter->source));
+		filter->restart = true;
+	}
+}
+
+/* Returns false when the audio could not be changed yet because it is in use,
+ * new outputs should not be started until it returns true. */
+static bool update_encoder(struct source_record_filter_context *filter, obs_data_t *settings, bool need_obs_encoder)
 {
 	const bool custom = use_custom_ffmpeg_output(settings);
 	const char *enc_id = get_encoder_id(settings);
@@ -1187,6 +1233,17 @@ static void update_encoder(struct source_record_filter_context *filter, obs_data
 	const bool uses_master_audio = audio_track > 0 || audio_track == AUDIO_TRACK_ALL || audio_track == AUDIO_TRACK_CUSTOM;
 	const bool used_master_audio =
 		filter->audio_track > 0 || filter->audio_track == AUDIO_TRACK_ALL || filter->audio_track == AUDIO_TRACK_CUSTOM;
+	if (!filter->closing && filter->audio_output && uses_master_audio != used_master_audio) {
+		/* Closing the audio output frees it, and active encoders still
+		 * disconnect from it when they stop. Keep audio_track as is, so
+		 * the change is detected again on the next call. */
+		if (audio_output_in_use(filter)) {
+			defer_audio_change(filter, settings);
+			return false;
+		}
+		/* everything is stopped, a requested restart is already done */
+		filter->restart = false;
+	}
 	if (filter->closing) {
 		if (!used_master_audio && filter->audio_output) {
 			audio_output_close(filter->audio_output);
@@ -1301,6 +1358,7 @@ static void update_encoder(struct source_record_filter_context *filter, obs_data
 	}
 	filter->audio_track = audio_track;
 	filter->audio_track_mask = audio_track_mask;
+	return true;
 }
 
 static void source_record_filter_update(void *data, obs_data_t *settings)
@@ -1376,8 +1434,10 @@ static void source_record_filter_update(void *data, obs_data_t *settings)
 
 	const bool custom = use_custom_ffmpeg_output(settings);
 	const bool need_obs_encoder = stream || replay_buffer || (!custom && record);
+	/* When not ready, the tick starts the outputs once the audio is changed. */
+	bool ready = true;
 	if (!filter->closing && (record_mode != OUTPUT_MODE_NONE || stream_mode != OUTPUT_MODE_NONE || replay_buffer)) {
-		update_encoder(filter, settings, need_obs_encoder);
+		ready = update_encoder(filter, settings, need_obs_encoder);
 	}
 
 	if (parent && filter->view && (record || replay_buffer)) {
@@ -1415,7 +1475,7 @@ static void source_record_filter_update(void *data, obs_data_t *settings)
 
 	if (record != filter->record) {
 		if (record) {
-			if (obs_source_enabled(filter->source) && filter->video_output)
+			if (ready && obs_source_enabled(filter->source) && filter->video_output)
 				start_file_output(filter, settings);
 		} else if (filter->fileOutput) {
 			if (filter->closing) {
@@ -1449,7 +1509,7 @@ static void source_record_filter_update(void *data, obs_data_t *settings)
 
 	if (replay_buffer != filter->replayBuffer) {
 		if (replay_buffer) {
-			if (obs_source_enabled(filter->source) && filter->video_output)
+			if (ready && obs_source_enabled(filter->source) && filter->video_output)
 				start_replay_output(filter, settings);
 		} else if (filter->replayOutput) {
 			obs_data_t *hotkeys = obs_hotkeys_save_output(filter->replayOutput);
@@ -1486,7 +1546,7 @@ static void source_record_filter_update(void *data, obs_data_t *settings)
 
 	if (stream != filter->stream) {
 		if (stream) {
-			if (obs_source_enabled(filter->source) && filter->video_output)
+			if (ready && obs_source_enabled(filter->source) && filter->video_output)
 				start_stream_output(filter, settings);
 		} else if (filter->streamOutput) {
 			if (filter->closing) {
@@ -1980,7 +2040,10 @@ static void source_record_filter_tick(void *data, float seconds)
 			const bool custom = use_custom_ffmpeg_output(s);
 			const bool need_obs_encoder =
 				context->stream || context->replayBuffer || (!custom && context->record);
-			update_encoder(context, s, need_obs_encoder);
+			if (!update_encoder(context, s, need_obs_encoder)) {
+				obs_data_release(s);
+				return;
+			}
 			if (context->record || context->stream || context->replayBuffer) {
 				obs_source_t *view_source = obs_view_get_source(context->view, SOURCE_CHANNEL);
 				if (view_source != parent)
