@@ -24,6 +24,19 @@
 #define BACKGROUND_CHANNEL 0
 #define SOURCE_CHANNEL 1
 
+/* Every recording attempt can create a new timestamped folder on disk, so the
+ * number of attempts is limited and the delay between them doubles. Changing a
+ * setting allows new attempts. */
+#define START_MAX_FAILURES 5
+#define START_RETRY_DELAY_NS 2000000000ULL
+
+struct start_retry {
+	int failures;
+	uint64_t next_attempt_ns;
+	/* the output did not start and has to be released by the tick */
+	bool release_output;
+};
+
 struct source_record_filter_context {
 	obs_source_t *source;
 	video_t *video_output;
@@ -42,7 +55,9 @@ struct source_record_filter_context {
 	bool stopping_stream_output;
 	bool stopping_replay_output;
 	bool restart;
-	int start_failures;
+	struct start_retry file_retry;
+	struct start_retry stream_retry;
+	struct start_retry replay_retry;
 	volatile long active_stop_threads;
 	obs_output_t *fileOutput;
 	obs_output_t *streamOutput;
@@ -301,6 +316,31 @@ static const char *GetFormatExt(const char *format)
 	return format;
 }
 
+static bool can_attempt_start(const struct start_retry *retry)
+{
+	return retry->failures < START_MAX_FAILURES && os_gettime_ns() >= retry->next_attempt_ns;
+}
+
+static void start_failed(struct source_record_filter_context *context, struct start_retry *retry, obs_output_t *output,
+			 const char *type)
+{
+	const char *error = output ? obs_output_get_last_error(output) : NULL;
+	const char *name = obs_source_get_name(context->source);
+
+	retry->next_attempt_ns = os_gettime_ns() + (START_RETRY_DELAY_NS << retry->failures);
+	retry->failures++;
+	retry->release_output = true;
+
+	blog(LOG_WARNING, "Source Record: could not start the %s output of '%s' (attempt %d of %d): %s", type, name,
+	     retry->failures, START_MAX_FAILURES,
+	     error && *error ? error : "no details available, check the path and the encoder settings");
+	if (retry->failures >= START_MAX_FAILURES)
+		blog(LOG_ERROR,
+		     "Source Record: giving up on the %s output of '%s'. Change a setting of the filter or restart the "
+		     "output to try again.",
+		     type, name);
+}
+
 static void start_file_output_task(void *data)
 {
 	struct source_record_filter_context *context;
@@ -310,13 +350,13 @@ static void start_file_output_task(void *data)
 	if (context->closing) {
 		/* the outputs are being torn down, don't start them anymore */
 	} else if (obs_output_start(context->fileOutput)) {
-		context->start_failures = 0;
+		context->file_retry.failures = 0;
 		if (!context->output_active) {
 			context->output_active = true;
 			obs_source_inc_showing(obs_filter_get_parent(context->source));
 		}
-	} else {
-		context->start_failures++;
+	} else if (context->record) {
+		start_failed(context, &context->file_retry, context->fileOutput, "recording");
 	}
 	context->starting_file_output = false;
 	obs_source_release(source);
@@ -335,6 +375,9 @@ static void start_stream_output_task(void *data)
 			context->output_active = true;
 			obs_source_inc_showing(obs_filter_get_parent(context->source));
 		}
+		context->stream_retry.failures = 0;
+	} else if (context->stream) {
+		start_failed(context, &context->stream_retry, context->streamOutput, "stream");
 	}
 	context->starting_stream_output = false;
 	obs_source_release(source);
@@ -531,6 +574,9 @@ static void start_replay_task(void *data)
 			context->output_active = true;
 			obs_source_inc_showing(obs_filter_get_parent(context->source));
 		}
+		context->replay_retry.failures = 0;
+	} else if (context->replayBuffer) {
+		start_failed(context, &context->replay_retry, context->replayOutput, "replay buffer");
 	}
 	context->starting_replay_output = false;
 	obs_source_release(source);
@@ -925,6 +971,7 @@ static void start_file_output(struct source_record_filter_context *filter, obs_d
 		}
 	}
 
+	filter->file_retry.release_output = false;
 	filter->starting_file_output = true;
 
 	run_queued_filter(start_file_output_task, filter);
@@ -1009,6 +1056,7 @@ static void start_stream_output(struct source_record_filter_context *filter, obs
 		obs_output_set_audio_encoder(filter->streamOutput, filter->audioEncoder[i], i);
 	}
 
+	filter->stream_retry.release_output = false;
 	filter->starting_stream_output = true;
 
 	run_queued_filter(start_stream_output_task, filter);
@@ -1066,6 +1114,7 @@ static void start_replay_output(struct source_record_filter_context *filter, obs
 			obs_output_set_audio_encoder(filter->replayOutput, filter->audioEncoder[i], i);
 	}
 
+	filter->replay_retry.release_output = false;
 	filter->starting_replay_output = true;
 
 	run_queued_filter(start_replay_task, filter);
@@ -1372,7 +1421,12 @@ static void source_record_filter_update(void *data, obs_data_t *settings)
 	/* A settings change may change the pixel format the source has to be
 	 * rendered in, and allows another attempt at starting the output. */
 	filter->wanted_view_format = get_view_format_settings(settings);
-	filter->start_failures = 0;
+	filter->file_retry.failures = 0;
+	filter->file_retry.next_attempt_ns = 0;
+	filter->stream_retry.failures = 0;
+	filter->stream_retry.next_attempt_ns = 0;
+	filter->replay_retry.failures = 0;
+	filter->replay_retry.next_attempt_ns = 0;
 	if (obs_data_get_bool(settings, "scale")) {
 		const char *res = obs_data_get_string(settings, "resolution");
 		uint32_t width, height;
@@ -1904,6 +1958,39 @@ static void source_record_replay_hotkey(void *data, obs_hotkey_id id, obs_hotkey
 	calldata_free(&cd);
 }
 
+/* An output that failed to start is kept until here, because the outputs are
+ * replaced on the graphics thread while the start tasks can run on the UI
+ * thread. Clearing the pointer allows the next attempt. */
+static void release_failed_outputs(struct source_record_filter_context *context)
+{
+	if (context->file_retry.release_output && !context->starting_file_output) {
+		context->file_retry.release_output = false;
+		if (!obs_output_active(context->fileOutput)) {
+			obs_output_release(context->fileOutput);
+			context->fileOutput = NULL;
+		}
+	}
+	if (context->stream_retry.release_output && !context->starting_stream_output) {
+		context->stream_retry.release_output = false;
+		if (!obs_output_active(context->streamOutput)) {
+			obs_output_release(context->streamOutput);
+			context->streamOutput = NULL;
+		}
+	}
+	if (context->replay_retry.release_output && !context->starting_replay_output) {
+		context->replay_retry.release_output = false;
+		if (context->replayOutput && !obs_output_active(context->replayOutput)) {
+			obs_data_t *settings = obs_source_get_settings(context->source);
+			obs_data_t *hotkeys = obs_hotkeys_save_output(context->replayOutput);
+			obs_data_set_obj(settings, "replay_hotkeys", hotkeys);
+			obs_data_release(hotkeys);
+			obs_data_release(settings);
+			obs_output_release(context->replayOutput);
+			context->replayOutput = NULL;
+		}
+	}
+}
+
 static void source_record_filter_tick(void *data, float seconds)
 {
 	UNUSED_PARAMETER(seconds);
@@ -2014,6 +2101,8 @@ static void source_record_filter_tick(void *data, float seconds)
 		/* else: encoder or outputs still winding down, retry on the next tick */
 	}
 
+	release_failed_outputs(context);
+
 	if (context->restart && context->output_active) {
 		stop_output_async(context, &context->fileOutput, OUTPUT_TYPE_FILE);
 		stop_output_async(context, &context->streamOutput, OUTPUT_TYPE_STREAM);
@@ -2023,11 +2112,12 @@ static void source_record_filter_tick(void *data, float seconds)
 		obs_source_dec_showing(obs_filter_get_parent(context->source));
 	} else if (obs_source_enabled(context->source)) {
 		const bool need_file = context->record && !context->fileOutput && !context->starting_file_output &&
-				       !context->stopping_file_output;
+				       !context->stopping_file_output && can_attempt_start(&context->file_retry);
 		const bool need_stream = context->stream && !context->streamOutput && !context->starting_stream_output &&
-					 !context->stopping_stream_output;
+					 !context->stopping_stream_output && can_attempt_start(&context->stream_retry);
 		const bool need_replay = context->replayBuffer && !context->replayOutput &&
-					 !context->starting_replay_output && !context->stopping_replay_output;
+					 !context->starting_replay_output && !context->stopping_replay_output &&
+					 can_attempt_start(&context->replay_retry);
 
 		if (need_file || need_stream || need_replay) {
 			if (!context->video_output || !width || !height)
@@ -2070,20 +2160,7 @@ static void source_record_filter_tick(void *data, float seconds)
 			obs_source_release(background_source);
 
 			if (need_file) {
-				/* Every attempt creates a new timestamped folder on disk, so give
-				 * up after a few tries instead of hammering the start. Changing a
-				 * setting resets the counter. */
-				if (context->start_failures >= 10) {
-					if (context->start_failures == 10) {
-						blog(LOG_ERROR,
-						     "Source Record: could not start the recording output for '%s'. "
-						     "Check the recording settings of the source.",
-						     obs_source_get_name(context->source));
-						context->start_failures++;
-					}
-				} else {
-					start_file_output(context, s);
-				}
+				start_file_output(context, s);
 			}
 			if (need_stream)
 				start_stream_output(context, s);
