@@ -64,6 +64,9 @@ struct source_record_filter_context {
 	obs_output_t *replayOutput;
 	obs_encoder_t *encoder;
 	obs_encoder_t *audioEncoder[MAX_AUDIO_MIXES];
+	/* only used by the recording when it is set to have no audio */
+	audio_t *silent_audio;
+	obs_encoder_t *silentEncoder;
 	obs_service_t *service;
 	bool record;
 	bool stream;
@@ -839,6 +842,56 @@ static void strip_ffmpeg_option(struct dstr *str, const char *opt_name)
 	}
 }
 
+static bool silent_audio_callback(void *param, uint64_t start_ts_in, uint64_t end_ts_in, uint64_t *out_ts, uint32_t mixers,
+				  struct audio_output_data *mixes)
+{
+	UNUSED_PARAMETER(param);
+	UNUSED_PARAMETER(end_ts_in);
+	UNUSED_PARAMETER(mixers);
+	UNUSED_PARAMETER(mixes);
+	/* the mix buffers are already cleared by libobs */
+	*out_ts = start_ts_in;
+	return true;
+}
+
+/* The recording outputs of OBS don't start without an audio encoder, so a
+ * recording without audio gets a silent track. It has its own audio output, so
+ * the stream and replay buffer keep their audio. When this fails the recording
+ * has no audio encoder and does not start, instead of recording sound. */
+static void create_silent_audio(struct source_record_filter_context *filter, obs_data_t *settings)
+{
+	if (!filter->silent_audio) {
+		struct audio_output_info oi = {0};
+		oi.name = "Source Record Silence";
+		oi.speakers = SPEAKERS_STEREO;
+		oi.samples_per_sec = audio_output_get_sample_rate(obs_get_audio());
+		oi.format = AUDIO_FORMAT_FLOAT_PLANAR;
+		oi.input_callback = silent_audio_callback;
+		if (audio_output_open(&filter->silent_audio, &oi) != AUDIO_OUTPUT_SUCCESS) {
+			filter->silent_audio = NULL;
+			blog(LOG_ERROR, "Source Record: could not create the silent audio of '%s'",
+			     obs_source_get_name(filter->source));
+		}
+	}
+
+	/* the previous recording is stopped here, see stopping_file_output */
+	obs_encoder_release(filter->silentEncoder);
+	filter->silentEncoder = NULL;
+	if (!filter->silent_audio)
+		return;
+
+	const char *enc_id = obs_data_get_string(settings, "audio_encoder");
+	if (!enc_id || !strlen(enc_id))
+		enc_id = "ffmpeg_aac";
+	obs_data_t *audio_settings = obs_data_create();
+	if (obs_data_has_user_value(settings, "audio_bitrate") || obs_data_has_default_value(settings, "audio_bitrate"))
+		obs_data_set_int(audio_settings, "bitrate", obs_data_get_int(settings, "audio_bitrate"));
+	filter->silentEncoder = obs_audio_encoder_create(enc_id, "Source Record Silence", audio_settings, 0, NULL);
+	obs_data_release(audio_settings);
+	if (filter->silentEncoder)
+		obs_encoder_set_audio(filter->silentEncoder, filter->silent_audio);
+}
+
 static void start_file_output(struct source_record_filter_context *filter, obs_data_t *settings)
 {
 	if (filter->stopping_file_output)
@@ -952,17 +1005,29 @@ static void start_file_output(struct source_record_filter_context *filter, obs_d
 		obs_output_update(filter->fileOutput, s);
 	}
 	obs_data_release(s);
+	const bool no_audio = obs_data_get_bool(settings, "record_no_audio");
+	if (no_audio)
+		create_silent_audio(filter, settings);
 	if (custom && filter->fileOutput) {
 		/* The ffmpeg output pulls the raw frames and audio itself. */
-		obs_output_set_media(filter->fileOutput, filter->video_output, filter->audio_output);
+		audio_t *audio = no_audio ? filter->silent_audio : filter->audio_output;
+		obs_output_set_media(filter->fileOutput, filter->video_output, audio);
 		obs_output_set_mixers(filter->fileOutput,
-				      filter->audio_output ? get_ffmpeg_audio_mixers(settings) : (size_t)0);
+				      audio ? (no_audio ? (size_t)1 : get_ffmpeg_audio_mixers(settings)) : (size_t)0);
 	} else {
 		if (filter->encoder) {
 			update_video_encoder(filter, settings);
 			obs_output_set_video_encoder(filter->fileOutput, filter->encoder);
 		}
-		for (int i = 0; i < MAX_AUDIO_MIXES; i++) {
+		if (no_audio) {
+			/* also drop the tracks of an earlier failed start with audio */
+			for (int i = 1; i < MAX_AUDIO_MIXES; i++) {
+				if (obs_output_get_audio_encoder(filter->fileOutput, i))
+					obs_output_set_audio_encoder(filter->fileOutput, NULL, i);
+			}
+			obs_output_set_audio_encoder(filter->fileOutput, filter->silentEncoder, 0);
+		}
+		for (int i = 0; i < MAX_AUDIO_MIXES && !no_audio; i++) {
 			if (!filter->audioEncoder[i])
 				continue;
 
@@ -1399,7 +1464,7 @@ static bool update_encoder(struct source_record_filter_context *filter, obs_data
 			if (filter->audio_output)
 				obs_encoder_set_audio(filter->audioEncoder[i], filter->audio_output);
 
-			if (filter->fileOutput && !custom)
+			if (filter->fileOutput && !custom && !obs_data_get_bool(settings, "record_no_audio"))
 				obs_output_set_audio_encoder(filter->fileOutput, filter->audioEncoder[i], i);
 			if (filter->replayOutput)
 				obs_output_set_audio_encoder(filter->replayOutput, filter->audioEncoder[i], i);
@@ -1686,6 +1751,8 @@ static void source_record_filter_defaults(obs_data_t *settings)
 	obs_data_set_default_string(settings, "rec_format",
 				    config_get_string(config, adv_out ? "AdvOut" : "SimpleOutput", "RecFormat2"));
 
+	obs_data_set_default_bool(settings, "record_no_audio", false);
+
 	/* Custom Output (FFmpeg) */
 	obs_data_set_default_bool(settings, "custom_ffmpeg_output", false);
 	obs_data_set_default_string(settings, "ff_video_encoder", "prores");
@@ -1827,6 +1894,12 @@ static void source_record_filter_destroy(void *data)
 	}
 	obs_encoder_release(context->encoder);
 	context->encoder = NULL;
+
+	/* closed last, the outputs and the encoder using it are gone here */
+	obs_encoder_release(context->silentEncoder);
+	context->silentEncoder = NULL;
+	audio_output_close(context->silent_audio);
+	context->silent_audio = NULL;
 
 	obs_weak_source_release(context->audio_source);
 	context->audio_source = NULL;
@@ -2321,6 +2394,8 @@ static obs_properties_t *source_record_filter_properties(void *data)
 
 	obs_properties_add_path(record, "path", obs_module_text("Path"), OBS_PATH_DIRECTORY, NULL, NULL);
 	obs_properties_add_text(record, "filename_formatting", obs_module_text("FilenameFormatting"), OBS_TEXT_DEFAULT);
+	p = obs_properties_add_bool(record, "record_no_audio", obs_module_text("RecordNoAudio"));
+	obs_property_set_long_description(p, obs_module_text("RecordNoAudioDescription"));
 	p = obs_properties_add_list(record, "rec_format", obs_module_text("RecFormat"), OBS_COMBO_TYPE_LIST,
 				    OBS_COMBO_FORMAT_STRING);
 	obs_property_list_add_string(p, "flv", "flv");
