@@ -82,6 +82,28 @@ static void run_queued(obs_task_t task, void *param)
 	}
 }
 
+/* Queued tasks can run after the filter was destroyed, so they get a weak
+ * reference to the filter source instead of a pointer to its context. */
+static void run_queued_filter(obs_task_t task, struct source_record_filter_context *context)
+{
+	run_queued(task, obs_source_get_weak_source(context->source));
+}
+
+/* Consumes the weak reference of a queued task. Returns a strong reference
+ * that keeps the context alive, or NULL when the filter is already gone. */
+static obs_source_t *get_queued_filter(void *data, struct source_record_filter_context **context)
+{
+	obs_weak_source_t *weak_source = data;
+	obs_source_t *source = obs_weak_source_get_source(weak_source);
+	obs_weak_source_release(weak_source);
+	*context = source ? obs_obj_get_data(source) : NULL;
+	if (source && !*context) {
+		obs_source_release(source);
+		return NULL;
+	}
+	return source;
+}
+
 static const char *source_record_filter_get_name(void *unused)
 {
 	UNUSED_PARAMETER(unused);
@@ -281,8 +303,13 @@ static const char *GetFormatExt(const char *format)
 
 static void start_file_output_task(void *data)
 {
-	struct source_record_filter_context *context = data;
-	if (obs_output_start(context->fileOutput)) {
+	struct source_record_filter_context *context;
+	obs_source_t *source = get_queued_filter(data, &context);
+	if (!source)
+		return;
+	if (context->closing) {
+		/* the outputs are being torn down, don't start them anymore */
+	} else if (obs_output_start(context->fileOutput)) {
 		context->start_failures = 0;
 		if (!context->output_active) {
 			context->output_active = true;
@@ -292,18 +319,25 @@ static void start_file_output_task(void *data)
 		context->start_failures++;
 	}
 	context->starting_file_output = false;
+	obs_source_release(source);
 }
 
 static void start_stream_output_task(void *data)
 {
-	struct source_record_filter_context *context = data;
-	if (obs_output_start(context->streamOutput)) {
+	struct source_record_filter_context *context;
+	obs_source_t *source = get_queued_filter(data, &context);
+	if (!source)
+		return;
+	if (context->closing) {
+		/* the outputs are being torn down, don't start them anymore */
+	} else if (obs_output_start(context->streamOutput)) {
 		if (!context->output_active) {
 			context->output_active = true;
 			obs_source_inc_showing(obs_filter_get_parent(context->source));
 		}
 	}
 	context->starting_stream_output = false;
+	obs_source_release(source);
 }
 
 static void release_encoders(void *param)
@@ -486,14 +520,20 @@ static void stop_output_async(struct source_record_filter_context *context, obs_
 
 static void start_replay_task(void *data)
 {
-	struct source_record_filter_context *context = data;
-	if (obs_output_start(context->replayOutput)) {
+	struct source_record_filter_context *context;
+	obs_source_t *source = get_queued_filter(data, &context);
+	if (!source)
+		return;
+	if (context->closing) {
+		/* the outputs are being torn down, don't start them anymore */
+	} else if (obs_output_start(context->replayOutput)) {
 		if (!context->output_active) {
 			context->output_active = true;
 			obs_source_inc_showing(obs_filter_get_parent(context->source));
 		}
 	}
 	context->starting_replay_output = false;
+	obs_source_release(source);
 }
 
 static void ensure_directory(char *path)
@@ -887,7 +927,7 @@ static void start_file_output(struct source_record_filter_context *filter, obs_d
 
 	filter->starting_file_output = true;
 
-	run_queued(start_file_output_task, filter);
+	run_queued_filter(start_file_output_task, filter);
 }
 
 #define FTL_PROTOCOL "ftl"
@@ -971,7 +1011,7 @@ static void start_stream_output(struct source_record_filter_context *filter, obs
 
 	filter->starting_stream_output = true;
 
-	run_queued(start_stream_output_task, filter);
+	run_queued_filter(start_stream_output_task, filter);
 }
 
 static void start_replay_output(struct source_record_filter_context *filter, obs_data_t *settings)
@@ -1028,7 +1068,7 @@ static void start_replay_output(struct source_record_filter_context *filter, obs
 
 	filter->starting_replay_output = true;
 
-	run_queued(start_replay_task, filter);
+	run_queued_filter(start_replay_task, filter);
 }
 
 static void copy_defaults(obs_data_t *from, obs_data_t *to)
@@ -1577,8 +1617,12 @@ static void source_record_filter_filter_remove(void *data, obs_source_t *parent)
 
 static void update_task(void *param)
 {
-	struct source_record_filter_context *context = param;
-	obs_source_update(context->source, NULL);
+	struct source_record_filter_context *context;
+	obs_source_t *source = get_queued_filter(param, &context);
+	if (!source)
+		return;
+	obs_source_update(source, NULL);
+	obs_source_release(source);
 }
 
 static void frontend_event(enum obs_frontend_event event, void *data)
@@ -1592,7 +1636,7 @@ static void frontend_event(enum obs_frontend_event event, void *data)
 	    event == OBS_FRONTEND_EVENT_RECORDING_PAUSED || event == OBS_FRONTEND_EVENT_RECORDING_UNPAUSED) {
 		context->last_frontend_event = (int)event;
 
-		obs_queue_task(OBS_TASK_GRAPHICS, update_task, data, false);
+		obs_queue_task(OBS_TASK_GRAPHICS, update_task, obs_source_get_weak_source(context->source), false);
 	} else if (event == OBS_FRONTEND_EVENT_EXIT || event == OBS_FRONTEND_EVENT_SCRIPTING_SHUTDOWN) {
 		context->closing = true;
 		context->exiting = true;
