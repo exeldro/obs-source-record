@@ -60,7 +60,10 @@ struct source_record_filter_context {
 	obs_hotkey_id replayHotkey;
 	int audio_track;
 	uint32_t audio_track_mask;
-	obs_weak_source_t *audio_source;
+	pthread_mutex_t audio_source_mutex;
+	struct named_audio *named_audio;
+	uint64_t named_audio_cursor;
+	bool audio_source_requested;
 	bool closing;
 	bool exiting;
 	long long replay_buffer_duration;
@@ -147,6 +150,289 @@ static void mix_audio(obs_source_t *parent, obs_source_t *child, void *param)
 	}
 }
 
+/* The capture callback receives post-filter planar floats before OBS applies
+ * track assignments. Keep one bounded source-timestamped stereo buffer for
+ * the private audio output. Composites keep their existing render path. */
+#define AUDIO_CLOCK_WINDOW_NS 2000000000ULL
+#define MAX_SYNC_OFFSET_NS 20000000000LL
+#define NAMED_AUDIO_CHANNELS 2
+
+struct named_audio {
+	obs_weak_source_t *source;
+	volatile long refs;
+	pthread_mutex_t mutex;
+	float *samples[NAMED_AUDIO_CHANNELS];
+	size_t capacity;
+	uint64_t master_end;
+	size_t clock_mix;
+	size_t last_clock_mix;
+	audio_t *clock;
+#if LIBOBS_API_MAJOR_VER < 33
+	bool check_monitor_only;
+#endif
+	uint32_t rate;
+	bool listening;
+	bool received;
+	uint64_t clock_adjust;
+	uint64_t first;
+	uint64_t end;
+};
+
+/* Source destruction can race the filter dropping its weak reference. The
+ * callback registration owns a reference until removed or its source dies. */
+static void named_audio_release(struct named_audio *audio)
+{
+	if (audio && os_atomic_dec_long(&audio->refs) == 0) {
+		obs_weak_source_release(audio->source);
+		pthread_mutex_destroy(&audio->mutex);
+		for (size_t ch = 0; ch < NAMED_AUDIO_CHANNELS; ch++)
+			bfree(audio->samples[ch]);
+		bfree(audio);
+	}
+}
+
+static uint64_t timestamp_distance(uint64_t a, uint64_t b)
+{
+	return a > b ? a - b : b - a;
+}
+
+/* Keep enough history for the selected positive sync offset and the core's
+ * normal device/mixer buffering. Reconfiguration is infrequent. */
+static void reserve_audio_history(struct named_audio *audio, int64_t offset)
+{
+	uint64_t history = AUDIO_CLOCK_WINDOW_NS;
+	if (offset > 0)
+		history += offset > MAX_SYNC_OFFSET_NS ? MAX_SYNC_OFFSET_NS : offset;
+	const uint64_t required = ns_to_audio_frames(audio->rate, history);
+	if (audio->capacity >= required)
+		return;
+	size_t capacity = 1;
+	while (capacity < required)
+		capacity *= 2;
+	for (size_t ch = 0; ch < NAMED_AUDIO_CHANNELS; ch++) {
+		float *plane = bmalloc(capacity * sizeof(float));
+		for (uint64_t pos = audio->first; pos < audio->end; pos++)
+			plane[pos & (capacity - 1)] = audio->samples[ch][pos & (audio->capacity - 1)];
+		bfree(audio->samples[ch]);
+		audio->samples[ch] = plane;
+	}
+	audio->capacity = capacity;
+}
+
+/* Only the master clock is used. Its ticks account for OBS expanding the
+ * global audio buffer, even when the selected input belongs to no OBS track. */
+static void named_audio_clock(void *param, size_t mix, struct audio_data *data)
+{
+	struct named_audio *audio = param;
+	/* A large capture-history resize must not block the native OBS audio output. */
+	if (pthread_mutex_trylock(&audio->mutex) != 0)
+		return;
+	audio->master_end = ns_to_audio_frames(audio->rate, data->timestamp) + data->frames;
+	audio->last_clock_mix = mix;
+	pthread_mutex_unlock(&audio->mutex);
+}
+
+/* libobs applies async video's clock correction while rendering the source.
+ * When a source has an assigned track, consume that track to make its
+ * source-local rendered buffer available. Never change the source's routing. */
+static bool use_async_rendered_mix(struct named_audio *audio, obs_source_t *source)
+{
+	if (!(obs_source_get_output_flags(source) & OBS_SOURCE_ASYNC))
+		return false;
+	uint32_t routes = obs_source_get_audio_mixers(source);
+	if (routes & (1u << audio->clock_mix))
+		return true;
+	for (size_t mix = 0; mix < MAX_AUDIO_MIXES; mix++) {
+		if (!(routes & (1u << mix)))
+			continue;
+		if (!audio_output_connect(audio->clock, mix, NULL, named_audio_clock, audio))
+			return false;
+		audio_output_disconnect(audio->clock, audio->clock_mix, named_audio_clock, audio);
+		audio->clock_mix = mix;
+		return true;
+	}
+	return false;
+}
+
+static void capture_named_audio(void *param, obs_source_t *source, const struct audio_data *data, bool muted)
+{
+	struct named_audio *audio = param;
+	pthread_mutex_lock(&audio->mutex);
+	if (!audio->listening || !data->frames) {
+		pthread_mutex_unlock(&audio->mutex);
+		return;
+	}
+
+	/* Some devices use their own clock. Keep one translation across packets,
+	 * and establish a new origin on a clock reset as libobs does. */
+	const uint64_t now = os_gettime_ns();
+	if (timestamp_distance(data->timestamp, now) < AUDIO_CLOCK_WINDOW_NS)
+		audio->clock_adjust = 0;
+	else if (!audio->received || timestamp_distance(data->timestamp + audio->clock_adjust, now) > AUDIO_CLOCK_WINDOW_NS)
+		audio->clock_adjust = now - data->timestamp;
+	reserve_audio_history(audio, obs_source_get_sync_offset(source));
+	const uint64_t ts = data->timestamp + audio->clock_adjust;
+	uint64_t start = ns_to_audio_frames(audio->rate, ts);
+	if (audio->received && timestamp_distance(start, audio->end) < ns_to_audio_frames(audio->rate, 70000000))
+		start = audio->end; /* Match libobs's smoothing of adjacent audio packets. */
+
+	const uint64_t end = start + data->frames;
+	if (!audio->received || start > audio->end + audio->capacity || end + audio->capacity < audio->first)
+		audio->first = audio->end = start;
+	audio->received = true;
+	if (end <= audio->first) {
+		pthread_mutex_unlock(&audio->mutex);
+		return;
+	}
+	if (end - audio->first > audio->capacity)
+		audio->first = end - audio->capacity;
+	const uint64_t gap = audio->end > audio->first ? audio->end : audio->first;
+	const uint64_t begin = start > audio->first ? start : audio->first;
+#if LIBOBS_API_MAJOR_VER < 33
+	if (audio->check_monitor_only && obs_source_get_monitoring_type(source) == OBS_MONITORING_TYPE_MONITOR_ONLY)
+		muted = true;
+#endif
+	const float gain = muted ? 0.0f : obs_source_get_volume(source);
+	for (size_t ch = 0; ch < NAMED_AUDIO_CHANNELS; ch++) {
+		const float *in = (const float *)data->data[ch];
+		float *plane = audio->samples[ch];
+		for (uint64_t pos = gap; pos < start; pos++)
+			plane[pos & (audio->capacity - 1)] = 0.0f;
+		for (uint64_t pos = begin; pos < end; pos++)
+			plane[pos & (audio->capacity - 1)] = in && gain ? in[pos - start] * gain : 0.0f;
+	}
+	if (end > audio->end)
+		audio->end = end;
+	pthread_mutex_unlock(&audio->mutex);
+}
+
+static void named_source_destroyed(void *param, calldata_t *data)
+{
+	/* Older libobs versions emit this signal before clearing capture callbacks. */
+	obs_source_remove_audio_capture_callback(calldata_ptr(data, "source"), capture_named_audio, param);
+	named_audio_release(param);
+}
+
+static struct named_audio *named_audio_create(obs_source_t *source)
+{
+	struct named_audio *audio = bzalloc(sizeof(*audio));
+	if (pthread_mutex_init(&audio->mutex, NULL) != 0) {
+		bfree(audio);
+		return NULL;
+	}
+	audio->refs = 1;
+	audio->source = obs_source_get_weak_source(source);
+	uint32_t flags = obs_source_get_output_flags(source);
+	uint32_t rendered = OBS_SOURCE_COMPOSITE;
+#ifdef OBS_SOURCE_SUBMIX
+	rendered |= OBS_SOURCE_SUBMIX;
+#endif
+	if ((flags & OBS_SOURCE_AUDIO) && !(flags & rendered)) {
+		audio->last_clock_mix = MAX_AUDIO_MIXES;
+		audio->clock = obs_get_audio();
+		audio->rate = audio->clock ? audio_output_get_sample_rate(audio->clock) : 0;
+		if (!audio->rate || !audio_output_connect(audio->clock, 0, NULL, named_audio_clock, audio)) {
+			audio->clock = NULL;
+			return audio;
+		}
+#if LIBOBS_API_MAJOR_VER < 33
+		audio->check_monitor_only = obs_get_version() < MAKE_SEMANTIC_VERSION(33, 0, 0);
+#endif
+		reserve_audio_history(audio, obs_source_get_sync_offset(source));
+		os_atomic_inc_long(&audio->refs);
+		signal_handler_connect(obs_source_get_signal_handler(source), "destroy", named_source_destroyed, audio);
+		obs_source_add_audio_capture_callback(source, capture_named_audio, audio);
+	}
+	return audio;
+}
+
+static void named_audio_detach(struct named_audio *audio)
+{
+	if (!audio)
+		return;
+	obs_source_t *source = obs_weak_source_get_source(audio->source);
+	if (audio->clock)
+		audio_output_disconnect(audio->clock, audio->clock_mix, named_audio_clock, audio);
+	if (source && audio->clock) {
+		/* Removal waits for in-flight captures. Never hold the sample mutex here. */
+		obs_source_remove_audio_capture_callback(source, capture_named_audio, audio);
+		signal_handler_disconnect(obs_source_get_signal_handler(source), "destroy", named_source_destroyed, audio);
+		named_audio_release(audio);
+	}
+	obs_source_release(source);
+	named_audio_release(audio);
+}
+
+static void set_audio_source(struct source_record_filter_context *filter, const char *name, bool active)
+{
+	obs_source_t *source = active && name && *name ? obs_get_source_by_name(name) : NULL;
+	if (source && obs_source_removed(source)) {
+		obs_source_release(source);
+		source = NULL;
+	}
+	pthread_mutex_lock(&filter->audio_source_mutex);
+	filter->audio_source_requested = name && *name;
+	struct named_audio *old = filter->named_audio;
+	if (old && source && obs_weak_source_references_source(old->source, source)) {
+		pthread_mutex_unlock(&filter->audio_source_mutex);
+		obs_source_release(source);
+		return;
+	}
+	filter->named_audio = source ? named_audio_create(source) : NULL;
+	if (!old || !old->clock || !filter->named_audio || !filter->named_audio->clock)
+		filter->named_audio_cursor = 0;
+	pthread_mutex_unlock(&filter->audio_source_mutex);
+	named_audio_detach(old);
+	obs_source_release(source);
+}
+
+static bool read_named_audio(struct named_audio *audio, uint64_t *cursor, bool available, int64_t offset_ns, uint32_t mixers,
+			     struct audio_output_data *mixes, uint64_t *ts)
+{
+	audio->listening = available && mixers != 0;
+	if (!audio->listening)
+		audio->received = false;
+	if (!mixers) {
+		*cursor = 0;
+		return false;
+	}
+	if (!audio->master_end)
+		return false;
+	if (offset_ns > MAX_SYNC_OFFSET_NS)
+		offset_ns = MAX_SYNC_OFFSET_NS;
+	if (offset_ns < -MAX_SYNC_OFFSET_NS)
+		offset_ns = -MAX_SYNC_OFFSET_NS;
+	const int64_t offset = (int64_t)ns_to_audio_frames(audio->rate, offset_ns < 0 ? -offset_ns : offset_ns) *
+			       (offset_ns < 0 ? -1 : 1);
+	/* Render slightly behind the master so both callback threads can deliver
+	 * each packet. A negative sync offset needs additional look-ahead. */
+	const uint64_t lag = 2 * AUDIO_OUTPUT_FRAMES + (offset < 0 ? (uint64_t)-offset : 0);
+	if (audio->master_end < lag + AUDIO_OUTPUT_FRAMES)
+		return false;
+	if (!*cursor)
+		*cursor = audio->master_end - lag - AUDIO_OUTPUT_FRAMES;
+	if (*cursor + AUDIO_OUTPUT_FRAMES > audio->master_end - lag + 1)
+		return false;
+
+	const uint64_t start = *cursor - offset;
+	const uint64_t begin = start > audio->first ? start : audio->first;
+	const uint64_t end = start + AUDIO_OUTPUT_FRAMES < audio->end ? start + AUDIO_OUTPUT_FRAMES : audio->end;
+	/* OBS clears every destination block. Missing samples, including positive
+	 * startup delay and source pauses, stay silent on the same clock. */
+	if (audio->received && begin < end) {
+		for (size_t mix = 0; mix < MAX_AUDIO_MIXES; mix++) {
+			if (!(mixers & (1u << mix)))
+				continue;
+			for (size_t ch = 0; ch < NAMED_AUDIO_CHANNELS; ch++)
+				for (uint64_t pos = begin; pos < end; pos++)
+					mixes[mix].data[ch][pos - start] = audio->samples[ch][pos & (audio->capacity - 1)];
+		}
+	}
+	*ts = audio_frames_to_ns(audio->rate, *cursor);
+	*cursor += AUDIO_OUTPUT_FRAMES;
+	return true;
+}
+
 static bool audio_input_callback(void *param, uint64_t start_ts_in, uint64_t end_ts_in, uint64_t *out_ts, uint32_t mixers,
 				 struct audio_output_data *mixes)
 {
@@ -158,14 +444,44 @@ static bool audio_input_callback(void *param, uint64_t start_ts_in, uint64_t end
 	}
 
 	obs_source_t *audio_source = NULL;
+	size_t source_mix = 0;
 	bool release_audio = false;
-	if (filter->audio_source) {
-		audio_source = obs_weak_source_get_source(filter->audio_source);
-		if (audio_source)
-			release_audio = true;
-	} else {
-		audio_source = obs_filter_get_parent(filter->source);
+	pthread_mutex_lock(&filter->audio_source_mutex);
+	struct named_audio *named = filter->named_audio;
+	const bool requested = filter->audio_source_requested;
+	if (named) {
+		audio_source = obs_weak_source_get_source(named->source);
+		release_audio = audio_source != NULL;
+		if (named->clock) {
+			const bool available = audio_source && !obs_source_removed(audio_source);
+			const int64_t offset = available ? obs_source_get_sync_offset(audio_source) : 0;
+			const bool has_route = available && use_async_rendered_mix(named, audio_source);
+			pthread_mutex_lock(&named->mutex);
+			const bool rendered = has_route && named->last_clock_mix == named->clock_mix;
+			if (rendered) {
+				/* Keep incoming samples warm if the user clears the last track mid-recording. */
+				named->listening = mixers != 0;
+				filter->named_audio_cursor = 0;
+				source_mix = named->clock_mix;
+			}
+			/* Advance the output clock through silence if the selected source disappears. */
+			const bool ready = !rendered && read_named_audio(named, &filter->named_audio_cursor, available, offset,
+									 mixers, mixes, out_ts);
+			/* Sources implementing audio_render alone never submit samples to a capture callback. */
+			const bool rendered_only = available && !named->received &&
+						   obs_source_get_speaker_layout(audio_source) == SPEAKERS_UNKNOWN &&
+						   !obs_source_audio_pending(audio_source) && obs_source_get_audio_timestamp(audio_source);
+			pthread_mutex_unlock(&named->mutex);
+			if (!rendered && !rendered_only) {
+				pthread_mutex_unlock(&filter->audio_source_mutex);
+				obs_source_release(audio_source);
+				return ready;
+			}
+		}
 	}
+	pthread_mutex_unlock(&filter->audio_source_mutex);
+	if (!requested)
+		audio_source = obs_filter_get_parent(filter->source);
 	if (!audio_source || obs_source_removed(audio_source)) {
 		*out_ts = start_ts_in;
 		if (release_audio)
@@ -242,7 +558,7 @@ static bool audio_input_callback(void *param, uint64_t start_ts_in, uint64_t end
 			continue;
 		for (size_t ch = 0; ch < channels; ch++) {
 			float *out = mixes[mix_idx].data[ch];
-			float *in = audio.output[0].data[ch];
+			float *in = audio.output[source_mix].data[ch];
 			if (!in)
 				continue;
 			for (size_t i = 0; i < AUDIO_OUTPUT_FRAMES; i++) {
@@ -398,6 +714,7 @@ static void stop_output_complete_task(void *data)
 
 			if (!context->record && !context->stream && !context->replayBuffer &&
 			    !context->stopping_file_output && !context->stopping_stream_output && !context->stopping_replay_output) {
+				set_audio_source(context, NULL, false);
 				if (context->output_active) {
 					context->output_active = false;
 					obs_source_t *parent = obs_filter_get_parent(context->source);
@@ -1336,6 +1653,15 @@ static void source_record_filter_update(void *data, obs_data_t *settings)
 
 	const bool custom = use_custom_ffmpeg_output(settings);
 	const bool need_obs_encoder = stream || replay_buffer || (!custom && record);
+	const bool by_name = !filter->closing && obs_data_get_bool(settings, "different_audio") &&
+			     obs_data_get_int(settings, "audio_track") == 0;
+	const bool wants_output = record || stream || replay_buffer;
+	/* A frontend stop request precedes the last encoded audio packet. Keep the
+	 * source history and its clock until the asynchronous outputs finish. */
+	if (wants_output || (!filter->output_active && !filter->stopping_file_output && !filter->stopping_stream_output &&
+			     !filter->stopping_replay_output))
+		set_audio_source(filter, by_name ? obs_data_get_string(settings, "audio_source") : NULL, wants_output);
+
 	if (!filter->closing && (record_mode != OUTPUT_MODE_NONE || stream_mode != OUTPUT_MODE_NONE || replay_buffer)) {
 		update_encoder(filter, settings, need_obs_encoder);
 	}
@@ -1472,35 +1798,6 @@ static void source_record_filter_update(void *data, obs_data_t *settings)
 			filter->audioEncoder[i] = NULL;
 		}
 	}
-
-	if (obs_data_get_bool(settings, "different_audio")) {
-		const char *source_name = obs_data_get_string(settings, "audio_source");
-		if (!strlen(source_name)) {
-			if (filter->audio_source) {
-				obs_weak_source_release(filter->audio_source);
-				filter->audio_source = NULL;
-			}
-		} else {
-			obs_source_t *source = obs_weak_source_get_source(filter->audio_source);
-			if (source)
-				obs_source_release(source);
-			if (!source || strcmp(source_name, obs_source_get_name(source)) != 0) {
-				if (filter->audio_source) {
-					obs_weak_source_release(filter->audio_source);
-					filter->audio_source = NULL;
-				}
-				source = obs_get_source_by_name(source_name);
-				if (source) {
-					filter->audio_source = obs_source_get_weak_source(source);
-					obs_source_release(source);
-				}
-			}
-		}
-
-	} else if (filter->audio_source) {
-		obs_weak_source_release(filter->audio_source);
-		filter->audio_source = NULL;
-	}
 }
 
 static void source_record_filter_save(void *data, obs_data_t *settings)
@@ -1606,6 +1903,10 @@ static void frontend_event(enum obs_frontend_event event, void *data)
 static void *source_record_filter_create(obs_data_t *settings, obs_source_t *source)
 {
 	struct source_record_filter_context *context = bzalloc(sizeof(struct source_record_filter_context));
+	if (pthread_mutex_init(&context->audio_source_mutex, NULL) != 0) {
+		bfree(context);
+		return NULL;
+	}
 	context->source = source;
 
 	da_push_back(source_record_filters, &source);
@@ -1670,12 +1971,11 @@ static void source_record_filter_destroy(void *data)
 	obs_encoder_release(context->encoder);
 	context->encoder = NULL;
 
-	obs_weak_source_release(context->audio_source);
-	context->audio_source = NULL;
-
 	if (context->audio_track == 0 && context->audio_output)
 		audio_output_close(context->audio_output);
 	context->audio_output = NULL;
+	set_audio_source(context, NULL, false);
+	pthread_mutex_destroy(&context->audio_source_mutex);
 
 	obs_service_release(context->service);
 	context->service = NULL;
